@@ -14,6 +14,15 @@ Requires the .NET 11 SDK and a running Docker engine. Observed result: exit code
 RESULT: DEFECT REPRODUCED. In 'race', the handed-out database and the re-resolved database failed with ObjectDisposedException. In 're-record', the handed-out database and the re-resolved database failed with ObjectDisposedException.
 ```
 
+## Reported upstream
+
+| | Issue | Fix |
+| --- | --- | --- |
+| Race (Weasel) | [JasperFx/weasel#952](https://github.com/JasperFx/weasel/issues/952) | [JasperFx/weasel#953](https://github.com/JasperFx/weasel/pull/953) |
+| Re-record (Marten) | [JasperFx/marten#6343](https://github.com/JasperFx/marten/issues/6343) | [JasperFx/marten#6344](https://github.com/JasperFx/marten/pull/6344) |
+
+With both fixes, built locally, the program ends with exit code `0`.
+
 ## Summary
 
 Two paths of `MasterTableTenancyBase` dispose a tenant database while its tenant
@@ -255,12 +264,12 @@ The re-record scenario uses the unmodified `MasterTableTenancy`.
   `Program.cs`. No other PostgreSQL version was run with it.
 - Only `MasterTableTenancy` with Marten's default `NpgsqlDataSourceFactory` was
   tested.
-- No fix was tried. Possible directions:
-  - do not dispose an `NpgsqlDataSource` that the factory shares with other
-    databases, or do not hand out a disposed one (weasel#947). This fixes the
-    re-resolved database in both scenarios. Depending on its shape it may also
-    keep the handed-out databases usable, but the refresh would still dispose
-    a `MartenDatabase` a caller holds,
-  - in `BuildDatabasesAsync`, do not dispose entries that were already
-    published. Publishing only after the generation check is not an option:
-    `publishResolved` explains why the check comes after the publish.
+- The proposed fixes (see [Reported upstream](#reported-upstream)) were run
+  with this program only as locally packed packages, not as released ones:
+  - Weasel: the refresh withdraws only what it published for tenants
+    invalidated since its read. Publishing only after the generation check
+    would not work: `publishResolved` explains why the check comes after the
+    publish.
+  - Marten: master-table tenant databases do not dispose the data source the
+    factory shares; the factory disposes it with the store. This also fixes
+    weasel#947 for Marten.
