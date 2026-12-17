@@ -1,8 +1,11 @@
-// Repro: Weasel's MasterTableTenancyBase.BuildDatabasesAsync withdraws and disposes a tenant
-// database it has already published to the tenancy cache, while another caller already holds it.
-// See README.md. Exit codes: 1 = defect reproduced, 0 = not reproduced, 2 = inconclusive.
+// Repro: Weasel's MasterTableTenancyBase disposes a tenant database that a caller already holds,
+// while the tenant stays enabled: BuildDatabasesAsync withdraws what it published when the tenants
+// change during the refresh (scenario 'race'), and AddDatabaseRecordAsync for a cached tenant
+// disposes the database it replaces, whose NpgsqlDataSource the new one shares (scenario
+// 're-record'). See README.md. Exit codes: 1 = defect reproduced, 0 = not reproduced, 2 = inconclusive.
 using JasperFx;
 using Marten;
+using Marten.Services;
 using Marten.Storage;
 using Npgsql;
 using Testcontainers.PostgreSql;
@@ -21,24 +24,28 @@ try
 
     var control = await RunScenario(server, "control", changeTenantsDuringRefresh: false);
     var race = await RunScenario(server, "race", changeTenantsDuringRefresh: true);
+    var reRecord = await RunReRecordScenario(server);
 
-    // Preconditions: the handed-out database works before the refresh completes in both scenarios,
+    // Preconditions: the handed-out database works before the tenant change in every scenario,
     // and the control scenario (no concurrent change) keeps both databases usable.
-    if (!control.AllUsable || race.Before != Usable)
+    if (!control.AllUsable || race.Before != Usable || reRecord.Before != Usable)
     {
-        Print("RESULT: INCONCLUSIVE. A precondition failed (control scenario or the probe before the refresh completed).");
+        Print("RESULT: INCONCLUSIVE. A precondition failed (control scenario or a probe before the tenant change).");
         return 2;
     }
 
-    if (race.After == Usable && race.Reresolved == Usable)
+    var defects = new[] { ("race", race), ("re-record", reRecord) }
+        .Where(x => !x.Item2.AllUsable)
+        .Select(x => $"In '{x.Item1}', {Disposed(x.Item2)} failed with ObjectDisposedException")
+        .ToList();
+
+    if (defects.Count == 0)
     {
-        Print("RESULT: NOT REPRODUCED. After the race both the handed-out and the re-resolved database work (possible fix).");
+        Print("RESULT: NOT REPRODUCED. In both 'race' and 're-record' the handed-out and the re-resolved database work (possible fix).");
         return 0;
     }
 
-    var disposed = new[] { (race.After, "the handed-out database"), (race.Reresolved, "the re-resolved database") }
-        .Where(x => x.Item1 != Usable).Select(x => x.Item2);
-    Print($"RESULT: DEFECT REPRODUCED. After the race, {string.Join(" and ", disposed)} failed with ObjectDisposedException.");
+    Print($"RESULT: DEFECT REPRODUCED. {string.Join(". ", defects)}.");
     return 1;
 }
 catch (Exception exception)
@@ -61,7 +68,9 @@ async Task<Outcome> RunScenario(string server, string name, bool changeTenantsDu
     await writer.AddDatabaseRecordAsync("tenant-a", tenantA);
     await writer.AddDatabaseRecordAsync("tenant-b", tenantB);
 
-    await using var node = new PausingTenancy(NewOptions(server), server, schema, timeout);
+    var options = NewOptions(server);
+    var node = new PausingTenancy(options, server, schema, timeout);
+    await using var store = NewStore(options, node);
     var refresh = Task.Run(() => node.BuildDatabasesAsync());
     try
     {
@@ -79,7 +88,7 @@ async Task<Outcome> RunScenario(string server, string name, bool changeTenantsDu
 
         // A concurrent resolver takes that tenant from the cache.
         var handedOut = (await node.GetTenantAsync(published)).Database;
-        var before = await Probe(handedOut);
+        var before = await Probe(store, published, handedOut);
         Print($"resolver got '{published}': {before}");
 
         if (changeTenantsDuringRefresh)
@@ -93,11 +102,11 @@ async Task<Outcome> RunScenario(string server, string name, bool changeTenantsDu
         await refresh.WaitAsync(timeout);
         Print("refresh completed");
 
-        var after = await Probe(handedOut);
+        var after = await Probe(store, published, handedOut);
         Print($"handed-out database for '{published}' after the refresh: {after}");
 
         var reresolved = (await node.GetTenantAsync(published)).Database;
-        var reresolvedState = await Probe(reresolved);
+        var reresolvedState = await Probe(store, published);
         Print($"re-resolved database for '{published}': same instance = {ReferenceEquals(reresolved, handedOut)}, " +
               $"same NpgsqlDataSource = {ReferenceEquals(DataSource(reresolved), DataSource(handedOut))}, " +
               $"state = {reresolvedState}");
@@ -111,26 +120,83 @@ async Task<Outcome> RunScenario(string server, string name, bool changeTenantsDu
     }
 }
 
-static async Task<string> Probe(IMartenDatabase database)
+async Task<Outcome> RunReRecordScenario(string server)
+{
+    Print("--- scenario 're-record' (record an already cached tenant again, same connection string)");
+    var tenantA = await CreateDatabase(server, "rerecord_tenant_a");
+    const string schema = "rerecord_tenants";
+
+    await using var writer = new MasterTableTenancy(NewOptions(server), server, schema);
+    await writer.AddDatabaseRecordAsync("tenant-a", tenantA);
+
+    // No refresh and no pause: one node resolves the tenant, then records it again.
+    var options = NewOptions(server);
+    var node = new MasterTableTenancy(options, server, schema);
+    await using var store = NewStore(options, node);
+    var handedOut = (await node.GetTenantAsync("tenant-a")).Database;
+    var before = await Probe(store, "tenant-a", handedOut);
+    Print($"resolver got 'tenant-a': {before}");
+
+    // The same tenant id and the same connection string, so the record does not change.
+    await node.AddDatabaseRecordAsync("tenant-a", tenantA);
+    Print("tenant-a recorded again");
+
+    var after = await Probe(store, "tenant-a", handedOut);
+    Print($"handed-out database for 'tenant-a' after the re-record: {after}");
+
+    var reresolved = (await node.GetTenantAsync("tenant-a")).Database;
+    var reresolvedState = await Probe(store, "tenant-a");
+    Print($"re-resolved database for 'tenant-a': same instance = {ReferenceEquals(reresolved, handedOut)}, " +
+          $"same NpgsqlDataSource = {ReferenceEquals(DataSource(reresolved), DataSource(handedOut))}, " +
+          $"state = {reresolvedState}");
+
+    return new Outcome(before, after, reresolvedState);
+}
+
+static string Disposed(Outcome outcome) =>
+    string.Join(" and ", new[] { (outcome.After, "the handed-out database"), (outcome.Reresolved, "the re-resolved database") }
+        .Where(x => x.Item1 != Usable).Select(x => x.Item2));
+
+// A Marten query, as an application runs it: on the given database (a caller that holds it), or,
+// without one, on whatever the store resolves for the tenant (a caller that resolves it now).
+static async Task<string> Probe(IDocumentStore store, string tenantId, IMartenDatabase? database = null)
 {
     try
     {
-        await using var connection = await DataSource(database).OpenConnectionAsync();
-        await using var command = new NpgsqlCommand("select 1", connection);
-        await command.ExecuteScalarAsync();
+        await using var session = database is null
+            ? store.QuerySession(tenantId)
+            : store.QuerySession(SessionOptions.ForDatabase(tenantId, database));
+        await session.Query<ProbeDocument>().CountAsync();
         return Usable;
     }
-    catch (ObjectDisposedException exception)
+    catch (Exception exception) when (FindDisposed(exception) is { } disposed)
     {
-        return $"ObjectDisposedException ({exception.ObjectName})";
+        return $"ObjectDisposedException ({disposed.ObjectName})";
     }
 }
+
+static ObjectDisposedException? FindDisposed(Exception? exception) => exception switch
+{
+    null => null,
+    ObjectDisposedException disposed => disposed,
+    AggregateException aggregate => aggregate.InnerExceptions.Select(FindDisposed).FirstOrDefault(x => x is not null),
+    _ => FindDisposed(exception.InnerException),
+};
 
 static StoreOptions NewOptions(string server)
 {
     var options = new StoreOptions { AutoCreateSchemaObjects = AutoCreate.CreateOrUpdate };
     options.Connection(server);
     return options;
+}
+
+// The node under test: a store whose tenancy is the given master-table tenancy, set up as
+// MultiTenantedDatabasesWithMasterDatabaseTable does it. The store disposes the tenancy.
+static DocumentStore NewStore(StoreOptions options, MasterTableTenancy tenancy)
+{
+    options.Advanced.DefaultTenantUsageEnabled = false;
+    options.Tenancy = tenancy;
+    return new DocumentStore(options);
 }
 
 static NpgsqlDataSource DataSource(IMartenDatabase database) => ((MartenDatabase)database).DataSource;
@@ -161,6 +227,11 @@ static void Print(string line) => Console.WriteLine(line);
 partial class Program
 {
     internal const string Usable = "usable";
+}
+
+class ProbeDocument
+{
+    public Guid Id { get; set; }
 }
 
 record Outcome(string Before, string After, string Reresolved)
